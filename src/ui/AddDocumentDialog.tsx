@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { BinderNode } from '../app/session'
 import { isFolderType } from './BinderTree'
+import { useBackHandler } from './useBackHandler'
 
 interface Props {
   roots: BinderNode[]
@@ -27,6 +28,7 @@ export default function AddDocumentDialog({ roots, defaultParent, onAdd, onClose
   const [title, setTitle] = useState('')
   const [parent, setParent] = useState<string>(defaultParent ?? '')
   const [error, setError] = useState<string | null>(null)
+  useBackHandler(true, onClose)
   const folders = folderOptions(roots)
 
   const submit = () => {

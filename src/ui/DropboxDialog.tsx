@@ -12,6 +12,7 @@ import {
   disconnect,
   subscribeAuth,
 } from '../app/dropboxauth'
+import { useBackHandler } from './useBackHandler'
 
 interface Props {
   onOpen: (session: ProjectSession, scrivPath: string, baseHashes: Map<string, string>) => void
@@ -19,6 +20,7 @@ interface Props {
 }
 
 export default function DropboxDialog({ onOpen, onClose }: Props) {
+  useBackHandler(true, onClose)
   const [token, setToken] = useState('')
   const [showManual, setShowManual] = useState(false)
   const [root, setRoot] = useState('/ebooks')

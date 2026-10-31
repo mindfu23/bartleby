@@ -28,6 +28,7 @@ import AddDocumentDialog from './ui/AddDocumentDialog'
 import MoveDialog from './ui/MoveDialog'
 import SettingsDialog from './ui/SettingsDialog'
 import InsightsPanel from './ui/InsightsPanel'
+import { useBackHandler } from './ui/useBackHandler'
 
 /** Titles of the binder items with these (lowercased) uuids. Items Scrivener
  *  added since we opened aren't in our binder, so they simply won't match —
@@ -178,6 +179,35 @@ export default function App() {
       removeNative?.()
     }
   }, [session])
+
+  const closeProject = () => {
+    if (!session) return
+    // Keep a recovery copy only if there are unexported changes to lose.
+    if (session.isDirty()) {
+      const snapshot = session.serialize()
+      void saveRecovery(snapshot)
+      setRecovery({ projectName: snapshot.projectName, savedAt: Date.now(), snapshot })
+    } else {
+      void clearRecovery()
+      setRecovery(null)
+    }
+    setSession(null)
+    setDirHandle(null)
+    setDropbox(null)
+    setSelected(null)
+  }
+
+  // Android back inside a project: step down the shell instead of quitting —
+  // Write/Insights → Outline, Outline → close (recovery keeps dirty work) →
+  // open screen. Desktop-width layouts have no tabs, so back closes directly.
+  // Dialogs register their own handlers on top of this one.
+  useBackHandler(session !== null, () => {
+    const hasTabs = !window.matchMedia('(min-width: 768px)').matches
+    if (hasTabs && mobileTab !== 'outline') setMobileTab('outline')
+    else closeProject()
+  })
+  // The inline save-to-Dropbox sheet closes like any other dialog.
+  useBackHandler(showDbxSave, () => setShowDbxSave(false))
 
   if (!session) {
     return (
@@ -601,22 +631,6 @@ export default function App() {
     } catch (e) {
       setSaveStatus(dropboxErr(e))
     }
-  }
-
-  const closeProject = () => {
-    // Keep a recovery copy only if there are unexported changes to lose.
-    if (session.isDirty()) {
-      const snapshot = session.serialize()
-      void saveRecovery(snapshot)
-      setRecovery({ projectName: snapshot.projectName, savedAt: Date.now(), snapshot })
-    } else {
-      void clearRecovery()
-      setRecovery(null)
-    }
-    setSession(null)
-    setDirHandle(null)
-    setDropbox(null)
-    setSelected(null)
   }
 
   return (

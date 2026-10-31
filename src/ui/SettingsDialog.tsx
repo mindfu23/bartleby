@@ -1,8 +1,10 @@
 import ThemePicker from './ThemePicker'
+import { useBackHandler } from './useBackHandler'
 
 /** User settings panel (opened from the gear icon). Home for app preferences;
  *  theme selection lives here now. Add future settings as new sections. */
 export default function SettingsDialog({ onClose }: { onClose: () => void }) {
+  useBackHandler(true, onClose)
   return (
     <div
       className="fixed inset-0 z-30 flex items-center justify-center bg-black/60 p-4"

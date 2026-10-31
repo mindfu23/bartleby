@@ -5,8 +5,10 @@ import App from './App'
 import ErrorBoundary from './ui/ErrorBoundary'
 import { initTheme } from './app/theme'
 import { completeAuthFromRedirect, initAuth, initNativeAuthListener } from './app/dropboxauth'
+import { initBackButton } from './app/backbutton'
 
 initTheme() // apply the saved theme before first paint
+void initBackButton() // Android back = navigate, not quit (no-op on web)
 
 const render = () =>
   createRoot(document.getElementById('root')!).render(

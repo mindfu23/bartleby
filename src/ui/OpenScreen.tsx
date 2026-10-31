@@ -6,6 +6,7 @@ import type { RecoveryRecord } from '../app/recovery'
 import DropboxDialog from './DropboxDialog'
 import SettingsDialog from './SettingsDialog'
 import { consumeResumeFlag } from '../app/dropboxauth'
+import { useBackHandler } from './useBackHandler'
 
 interface Props {
   onOpen: (session: ProjectSession, dirHandle: FileSystemDirectoryHandle | null) => void
@@ -29,6 +30,9 @@ export default function OpenScreen({ onOpen, onOpenDropbox, recovery, onRestore,
   // redirect, so connecting feels like one continuous action.
   const [showDropbox, setShowDropbox] = useState(() => consumeResumeFlag())
   const [showSettings, setShowSettings] = useState(false)
+  // Android back closes the inline project chooser (the named dialogs
+  // register their own handlers). With nothing open, back minimizes the app.
+  useBackHandler(choices !== null, () => setChoices(null))
   const direct = supportsDirectAccess()
 
   const openFrom = async (

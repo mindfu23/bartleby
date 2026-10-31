@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { BinderNode } from '../app/session'
 import { isFolderType } from './BinderTree'
+import { useBackHandler } from './useBackHandler'
 
 interface Props {
   roots: BinderNode[]
@@ -41,6 +42,7 @@ export default function MoveDialog({ roots, node, onMove, onClose }: Props) {
   const [dest, setDest] = useState<string>('')
   const [position, setPosition] = useState<'top' | 'bottom'>('bottom')
   const [error, setError] = useState<string | null>(null)
+  useBackHandler(true, onClose)
 
   const folders = folderOptions(roots, subtreeUuids(node))
 

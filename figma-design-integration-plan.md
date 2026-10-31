@@ -113,9 +113,9 @@ Asked whether the app should use a locally-installed Dropbox before going over t
 **Shipped already:**
 - **Cached project listing** (`src/app/browsecache.ts`) — reopening the picker shows the last-known list **instantly**, then refreshes behind it (stale-while-revalidate); remembers the folder, so no retyping `/ebooks`. Header shows `· from 5 min ago` / `· refreshing…`. **A failed background refresh deliberately keeps the cached list on screen** — being offline must not hide your projects.
 - **"Check again"** on the Scrivener-lock banner — close it in Scrivener, tap, banner clears.
+- **Android back button** ✅ (2026-07-17). Handler *stack*: `src/app/backbutton.ts` (pure, tested) + `src/ui/useBackHandler.ts` hook; `initBackButton()` in `main.tsx` (no-op on web). Whatever is on top registers while mounted: every dialog (Settings/Add/Move/Dropbox/save-sheet/project-chooser) closes on back; in a project, Write/Insights → Outline → close-project (recovery keeps dirty work, so no confirm needed) → open screen; empty stack → `App.minimizeApp()` — **never quits**. Desktop-width (≥768px, no tabs) skips the tab step. Registration order = open order, so dialogs always beat the shell.
 
 **To do, most valuable first:**
-1. **Android back button — closest thing to a bug; do first.** Back almost certainly **quits the app** from any screen, mid-edit. Should: close a dialog → go Write→Outline → only exit at top level (confirm if dirty). Use `@capacitor/app` `backButton`.
 2. **App icon + splash** — still the default Capacitor icon. Alpha necessity; per user convention the logo doubles as the home-screen icon.
 3. **Status bar theming** — status bar is fixed while themes change the background (Parchment will look wrong). `@capacitor/status-bar`, driven from `applyTheme()`.
 4. **Real offline support** — cache the *opened project* locally (reuse the IndexedDB recovery machinery) so it opens/edits with no connection; **queue the save** for reconnect. This is the honest version of the local-Dropbox idea above.
@@ -124,7 +124,7 @@ Asked whether the app should use a locally-installed Dropbox before going over t
 
 ## Order
 1. ~~**Gate 0 — Capacitor**~~ ✅ OAuth passed; finish the device gate (edit → save → Mac Scrivener clean).
-2. **Android polish 1–3** (back button, icon/splash, status bar) — small, and #1 is near-bug.
+2. **Android polish 1–3** — ~~back button~~ ✅; icon/splash + status bar remain.
 3. **Phase D — writing.history analytics** — best value/effort in the plan: real data, **read-only** (no format-write risk), fills the currently-thin Insights tab.
 4. **Typography + branded header** — cheap, highest visual payoff.
 5. **Phase B-rest — Home/library cards** — needs the stats cache; D's parsing overlaps.
@@ -134,7 +134,9 @@ Asked whether the app should use a locally-installed Dropbox before going over t
 **Alpha = 1 + 2 + 3 + 4 + 5.** C is nice-to-have; E is not alpha.
 
 ## Pick up here (next session)
-- **User action outstanding:** register **`bartleby://auth`** in the Dropbox App Console → Redirect URIs (alongside the two `https://` ones) if not already done — the emulator sign-in worked, so it likely is.
-- **Then:** finish the device gate (edit → save → open in Mac Scrivener, expect no repair/conflict dialog), and start Android polish #1 (back button).
-- **Deploy is `npx netlify deploy --prod --dir=dist --no-build`** — `--no-build` is mandatory (see CLAUDE.md); verify by fetching the live bundle, never by the CLI's success line.
-- 125 tests passing; web live and byte-identical to the tested build.
+- **User actions outstanding:**
+  - Register **`bartleby://auth`** in the Dropbox App Console → Redirect URIs (alongside the two `https://` ones) if not already done — the emulator sign-in worked, so it likely is.
+  - **Device gate:** install the fresh APK (`android/app/build/outputs/apk/debug/app-debug.apk`, rebuilt 2026-07-17 with the back-button fix), edit → save → open in Mac Scrivener, expect no repair/conflict dialog. While there, exercise back: dialog → tab → close → minimize.
+  - **Web deploy pending:** the 2026-07-17 build (133 tests) is NOT yet deployed — run `npx netlify deploy --prod --dir=dist --no-build` (permission classifier blocked Claude from running it). Behavior-identical on web, so no urgency.
+- **Then:** Android polish #2 (app icon + splash) and #3 (status-bar theming via `@capacitor/status-bar` from `applyTheme()`).
+- 133 tests passing (back-button stack + hook covered).
