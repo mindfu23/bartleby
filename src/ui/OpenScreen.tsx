@@ -6,7 +6,9 @@ import {
   localAvailable,
   listProjects as listLocalProjects,
   readProject as readLocalProject,
+  saveProjectFull as saveLocalProjectFull,
   deleteProject as deleteLocalProject,
+  uniqueProjectName as uniqueLocalName,
 } from '../app/localfs'
 import type { RecoveryRecord } from '../app/recovery'
 import DropboxDialog from './DropboxDialog'
@@ -79,6 +81,30 @@ export default function OpenScreen({
     if (!window.confirm(`Delete “${name}” from this device? This can’t be undone.`)) return
     await deleteLocalProject(name)
     setLocalProjects((prev) => (prev ?? []).filter((n) => n !== name))
+  }
+
+  // Create a new blank project on this device from the bundled template, then
+  // open it. The template is cloned (not authored) so its RTF stays valid, and
+  // exportFiles(name) renames the binder to the new package name.
+  const createNewLocal = async () => {
+    const entered = window.prompt('Name your new project:', 'Untitled Project')?.trim()
+    if (!entered) return
+    setBusy(true)
+    setError(null)
+    try {
+      const res = await fetch(`${import.meta.env.BASE_URL}blank-template.scriv.zip`)
+      if (!res.ok) throw new Error('Could not load the project template.')
+      const template = await importZip(await res.arrayBuffer())
+      const name = await uniqueLocalName(entered)
+      const built = ProjectSession.open(template)
+      await saveLocalProjectFull(name, built.exportFiles(name))
+      // Re-open from the stored copy so the session is canonical for the name.
+      onOpenLocal(ProjectSession.open(await readLocalProject(name)), name)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
   }
 
   const openFrom = async (
@@ -198,29 +224,40 @@ export default function OpenScreen({
         </p>
       </div>
 
-      {localAvailable() && localProjects && localProjects.length > 0 && (
-        <div className="flex w-full max-w-sm flex-col gap-1">
-          <h2 className="px-1 text-sm font-medium text-ink-soft">On this device</h2>
-          {localProjects.map((name) => (
-            <div key={name} className="flex items-center gap-1 rounded hover:bg-surface">
-              <button
-                disabled={busy}
-                onClick={() => void openLocal(name)}
-                className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left text-sm text-ink disabled:opacity-50"
-              >
-                <span className="shrink-0">📖</span>
-                <span className="truncate">{name}</span>
-              </button>
-              <button
-                onClick={() => void removeLocal(name)}
-                aria-label={`Delete ${name} from this device`}
-                title="Delete from this device"
-                className="shrink-0 px-2 py-2 text-ink-faint hover:text-red-400"
-              >
-                🗑
-              </button>
+      {localAvailable() && (
+        <div className="flex w-full max-w-sm flex-col gap-2">
+          <button
+            disabled={busy}
+            onClick={() => void createNewLocal()}
+            className="rounded-lg border border-edge px-5 py-3 font-medium text-ink transition hover:bg-surface disabled:opacity-50"
+          >
+            + New blank project
+          </button>
+          {localProjects && localProjects.length > 0 && (
+            <div className="flex flex-col gap-1">
+              <h2 className="px-1 text-sm font-medium text-ink-soft">On this device</h2>
+              {localProjects.map((name) => (
+                <div key={name} className="flex items-center gap-1 rounded hover:bg-surface">
+                  <button
+                    disabled={busy}
+                    onClick={() => void openLocal(name)}
+                    className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left text-sm text-ink disabled:opacity-50"
+                  >
+                    <span className="shrink-0">📖</span>
+                    <span className="truncate">{name}</span>
+                  </button>
+                  <button
+                    onClick={() => void removeLocal(name)}
+                    aria-label={`Delete ${name} from this device`}
+                    title="Delete from this device"
+                    className="shrink-0 px-2 py-2 text-ink-faint hover:text-red-400"
+                  >
+                    🗑
+                  </button>
+                </div>
+              ))}
             </div>
-          ))}
+          )}
         </div>
       )}
 
