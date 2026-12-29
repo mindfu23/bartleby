@@ -201,8 +201,13 @@ export async function beginAuth(): Promise<void> {
   const url = buildAuthUrl(key, await challengeFor(verifier), redirectUri())
 
   if (isNative()) {
-    const { Browser } = await import('@capacitor/browser')
-    await Browser.open({ url })
+    // Open the FULL external browser, not an in-app Custom Tab. Chrome Custom
+    // Tabs refuse to fire a custom-scheme (bartleby://) redirect back to the
+    // app, so the auth code never returns (verified on a Chrome-101 WebView,
+    // 2026-12-28). The default browser launches the bartleby://auth intent
+    // reliably, which MainActivity (singleTask + intent-filter) receives.
+    const { AppLauncher } = await import('@capacitor/app-launcher')
+    await AppLauncher.openUrl({ url })
     return
   }
   try {
@@ -282,12 +287,13 @@ export async function completeAuthFromRedirect(): Promise<boolean> {
 export async function initNativeAuthListener(): Promise<void> {
   if (!isNative()) return
   const { App } = await import('@capacitor/app')
-  const { Browser } = await import('@capacitor/browser')
   await App.addListener('appUrlOpen', ({ url }) => {
     if (!url.toLowerCase().startsWith('bartleby://auth')) return
-    void completeAuthFromUrl(url)
-      .catch((e) => console.error('Dropbox auth did not complete:', e))
-      .finally(() => void Browser.close().catch(() => {}))
+    // The deep link brings MainActivity (singleTask) to the front; the external
+    // browser tab is left in the background (there's no Custom Tab to close).
+    void completeAuthFromUrl(url).catch((e) =>
+      console.error('Dropbox auth did not complete:', e),
+    )
   })
 }
 
