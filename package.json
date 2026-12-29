@@ -12,9 +12,9 @@
     "test:watch": "vitest",
     "dg0": "tsx scripts/dg0.ts",
     "android:sync": "npm run build && npx cap sync android",
-    "android:apk": "npm run android:sync && cd android && JAVA_HOME=\"/Applications/Android Studio.app/Contents/jbr/Contents/Home\" ANDROID_HOME=\"$HOME/Library/Android/sdk\" ./gradlew assembleDebug",
+    "android:apk": "npm run android:sync && cd android && JAVA_HOME=\"$HOME/Library/Java/JavaVirtualMachines/jbr-21.0.11/Contents/Home\" ANDROID_HOME=\"$HOME/Library/Android/sdk\" ./gradlew assembleDebug",
     "android:open": "npx cap open android",
-    "android:run": "npm run android:sync && JAVA_HOME=\"/Applications/Android Studio.app/Contents/jbr/Contents/Home\" ANDROID_HOME=\"$HOME/Library/Android/sdk\" npx cap run android"
+    "android:run": "npm run android:sync && JAVA_HOME=\"$HOME/Library/Java/JavaVirtualMachines/jbr-21.0.11/Contents/Home\" ANDROID_HOME=\"$HOME/Library/Android/sdk\" npx cap run android"
   },
   "dependencies": {
     "@capacitor/android": "^7.6.8",
@@ -36,6 +36,7 @@
     "@types/react-dom": "^19.1.5",
     "@vitejs/plugin-react": "^4.5.0",
     "happy-dom": "^20.10.6",
+    "postcss-preset-env": "^11.6.3",
     "tailwindcss": "^4.1.8",
     "tsx": "^4.23.0",
     "typescript": "~5.8.3",
