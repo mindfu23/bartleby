@@ -1,7 +1,13 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ProjectSession } from '../app/session'
 import { importZip, importFileList } from '../app/zipio'
 import { supportsDirectAccess, pickProjectDirectory, readProject } from '../app/fsio'
+import {
+  localAvailable,
+  listProjects as listLocalProjects,
+  readProject as readLocalProject,
+  deleteProject as deleteLocalProject,
+} from '../app/localfs'
 import type { RecoveryRecord } from '../app/recovery'
 import DropboxDialog from './DropboxDialog'
 import SettingsDialog from './SettingsDialog'
@@ -10,6 +16,7 @@ import { useBackHandler } from './useBackHandler'
 
 interface Props {
   onOpen: (session: ProjectSession, dirHandle: FileSystemDirectoryHandle | null) => void
+  onOpenLocal: (session: ProjectSession, name: string) => void
   onOpenDropbox: (
     session: ProjectSession,
     scrivPath: string,
@@ -20,7 +27,14 @@ interface Props {
   onDiscard: () => void
 }
 
-export default function OpenScreen({ onOpen, onOpenDropbox, recovery, onRestore, onDiscard }: Props) {
+export default function OpenScreen({
+  onOpen,
+  onOpenLocal,
+  onOpenDropbox,
+  recovery,
+  onRestore,
+  onDiscard,
+}: Props) {
   const folderRef = useRef<HTMLInputElement>(null)
   const zipRef = useRef<HTMLInputElement>(null)
   const [error, setError] = useState<string | null>(null)
@@ -34,6 +48,38 @@ export default function OpenScreen({ onOpen, onOpenDropbox, recovery, onRestore,
   // register their own handlers). With nothing open, back minimizes the app.
   useBackHandler(choices !== null, () => setChoices(null))
   const direct = supportsDirectAccess()
+
+  // Projects stored on this device (native app only). null = not loaded yet.
+  const [localProjects, setLocalProjects] = useState<string[] | null>(null)
+  useEffect(() => {
+    if (!localAvailable()) return
+    void listLocalProjects()
+      .then(setLocalProjects)
+      .catch(() => setLocalProjects([]))
+  }, [])
+
+  const openLocal = async (name: string) => {
+    setBusy(true)
+    setError(null)
+    try {
+      const files = await readLocalProject(name)
+      if (files.size === 0) {
+        setError('That project has no files on this device.')
+        return
+      }
+      onOpenLocal(ProjectSession.open(files), name)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const removeLocal = async (name: string) => {
+    if (!window.confirm(`Delete “${name}” from this device? This can’t be undone.`)) return
+    await deleteLocalProject(name)
+    setLocalProjects((prev) => (prev ?? []).filter((n) => n !== name))
+  }
 
   const openFrom = async (
     load: () => Promise<{
@@ -151,6 +197,32 @@ export default function OpenScreen({ onOpen, onOpenDropbox, recovery, onRestore,
             : 'This browser can’t write to folders — open a .scriv or .zip and export an edited copy. On phones, zip the .scriv folder first.'}
         </p>
       </div>
+
+      {localAvailable() && localProjects && localProjects.length > 0 && (
+        <div className="flex w-full max-w-sm flex-col gap-1">
+          <h2 className="px-1 text-sm font-medium text-ink-soft">On this device</h2>
+          {localProjects.map((name) => (
+            <div key={name} className="flex items-center gap-1 rounded hover:bg-surface">
+              <button
+                disabled={busy}
+                onClick={() => void openLocal(name)}
+                className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left text-sm text-ink disabled:opacity-50"
+              >
+                <span className="shrink-0">📖</span>
+                <span className="truncate">{name}</span>
+              </button>
+              <button
+                onClick={() => void removeLocal(name)}
+                aria-label={`Delete ${name} from this device`}
+                title="Delete from this device"
+                className="shrink-0 px-2 py-2 text-ink-faint hover:text-red-400"
+              >
+                🗑
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {showSettings && <SettingsDialog onClose={() => setShowSettings(false)} />}
 

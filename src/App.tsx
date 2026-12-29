@@ -2,6 +2,12 @@ import { useCallback, useEffect, useState } from 'react'
 import { ProjectSession, type BinderNode, type MovePosition } from './app/session'
 import { exportZip } from './app/zipio'
 import { writeProjectDelta } from './app/fsio'
+import {
+  localAvailable,
+  saveProjectFull as saveLocalProjectFull,
+  backupProject as backupLocalProject,
+  uniqueProjectName as uniqueLocalName,
+} from './app/localfs'
 import { saveRecovery, loadRecovery, clearRecovery, type RecoveryRecord } from './app/recovery'
 import {
   uploadProject,
@@ -58,6 +64,9 @@ function downloadBlob(blob: Blob, filename: string) {
 export default function App() {
   const [session, setSession] = useState<ProjectSession | null>(null)
   const [dirHandle, setDirHandle] = useState<FileSystemDirectoryHandle | null>(null)
+  // Set when the project lives in on-device local storage (Capacitor app). `name`
+  // is its library folder base name; saves rewrite that `.scriv` in place.
+  const [local, setLocal] = useState<{ name: string } | null>(null)
   const [backupDone, setBackupDone] = useState(false)
   const [saveStatus, setSaveStatus] = useState<string | null>(null)
   const [selected, setSelected] = useState<BinderNode | null>(null)
@@ -194,6 +203,7 @@ export default function App() {
     setSession(null)
     setDirHandle(null)
     setDropbox(null)
+    setLocal(null)
     setSelected(null)
   }
 
@@ -218,6 +228,7 @@ export default function App() {
           setSession(ProjectSession.deserialize(recovery.snapshot))
           setDirHandle(null)
           setDropbox(null)
+          setLocal(null)
           setBackupDone(false)
           setSaveStatus(null)
           setSelected(null)
@@ -231,6 +242,17 @@ export default function App() {
           setSession(s)
           setDirHandle(handle)
           setDropbox(null)
+          setLocal(null)
+          setBackupDone(false)
+          setSaveStatus(null)
+          setSelected(null)
+          setRecovery(null)
+        }}
+        onOpenLocal={(s, name) => {
+          setSession(s)
+          setDirHandle(null)
+          setDropbox(null)
+          setLocal({ name })
           setBackupDone(false)
           setSaveStatus(null)
           setSelected(null)
@@ -240,6 +262,7 @@ export default function App() {
           setSession(s)
           setDirHandle(null)
           setDropbox({ scrivPath, base: baseHashes })
+          setLocal(null)
           setBackupDone(false)
           setSaveStatus(null)
           setSelected(null)
@@ -474,6 +497,52 @@ export default function App() {
     }
   }
 
+  // Save an already-local project back to its on-device folder. A full write
+  // (not a delta) keeps the on-disk `.scrivx` named after the package — the one
+  // invariant that, if broken, makes Scrivener mint a rival binder (#6) — and is
+  // cheap on-device. A one-time safety copy is made before the first save.
+  const saveToLocal = async () => {
+    if (!local || !session.isDirty()) return
+    setSaveStatus('Saving…')
+    try {
+      if (!backupDone) {
+        await backupLocalProject(local.name) // best-effort; never blocks the save
+        setBackupDone(true)
+      }
+      await saveLocalProjectFull(local.name, session.exportFiles(local.name))
+      session.markSaved()
+      refresh()
+      void clearRecovery()
+      setRecovery(null)
+      setSaveStatus('Saved to device ✓')
+      setTimeout(() => setSaveStatus(null), 3000)
+    } catch (e) {
+      setSaveStatus(`Save failed: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
+  // Store the currently-open project (opened from a zip copy, Dropbox, etc.) into
+  // on-device storage, then switch to saving it locally from here on.
+  const saveCurrentToDevice = async () => {
+    setSaveStatus('Saving to this device…')
+    try {
+      const name = await uniqueLocalName(session.projectName)
+      await saveLocalProjectFull(name, session.exportFiles(name))
+      session.markSaved()
+      setLocal({ name })
+      setDirHandle(null)
+      setDropbox(null)
+      setBackupDone(true) // the fresh full copy is itself the baseline
+      refresh()
+      void clearRecovery()
+      setRecovery(null)
+      setSaveStatus(`Saved to this device as “${name}” ✓`)
+      setTimeout(() => setSaveStatus(null), 4000)
+    } catch (e) {
+      setSaveStatus(`Save failed: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
   const basename = (p: string) => p.slice(p.lastIndexOf('/') + 1)
 
   const afterDropboxSave = (msg: string) => {
@@ -680,6 +749,23 @@ export default function App() {
               className="rounded bg-sky-700 px-3 py-1.5 text-sm font-medium text-sky-50 hover:bg-sky-600"
             >
               {session.isDirty() ? '● ' : ''}Save to Dropbox
+            </button>
+          )}
+          {local && (
+            <button
+              onClick={saveToLocal}
+              disabled={!session.isDirty()}
+              className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:bg-accent-hover disabled:opacity-40"
+            >
+              {session.isDirty() ? '● ' : ''}Save
+            </button>
+          )}
+          {!local && localAvailable() && (
+            <button
+              onClick={saveCurrentToDevice}
+              className="rounded border border-edge px-3 py-1.5 text-sm text-ink hover:bg-surface"
+            >
+              Save to this device
             </button>
           )}
           <button
