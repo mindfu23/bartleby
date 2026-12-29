@@ -32,8 +32,14 @@ export default function EditorPane({
   node, text, comments, onSave, onRename, onAddComment, onEditComment, onDeleteComment,
   onMoveRequest, onTrash,
 }: Props) {
-  const [draft, setDraft] = useState(text)
   const [titleDraft, setTitleDraft] = useState(node?.title ?? '')
+  // The body textarea is UNCONTROLLED: its value lives in the DOM (read via
+  // textareaRef), so typing doesn't re-render React per keystroke — essential on
+  // slow devices / large docs, where a controlled value caused ~1s/char.
+  // `bodyDirty` only flips on the FIRST edit (to show the indicator + enable
+  // Save); later keystrokes don't re-render.
+  const [bodyDirty, setBodyDirty] = useState(false)
+  const bodyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [savedFlash, setSavedFlash] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -48,7 +54,7 @@ export default function EditorPane({
 
   const isFolder = node ? isFolderType(node.type) : false
   const titleChanged = !!node && titleDraft.trim() !== node.title
-  const bodyChanged = !!node && !isFolder && draft !== text
+  const bodyChanged = !!node && !isFolder && bodyDirty
   const modified = titleChanged || bodyChanged
 
   // Save commits whatever is pending — the retitle, the body edit, or both.
@@ -56,9 +62,10 @@ export default function EditorPane({
     if (!node || !modified) return
     let err: string | null = null
     if (titleChanged) err = onRename(titleDraft.trim())
-    if (!err && bodyChanged) err = onSave(draft)
+    if (!err && bodyChanged) err = onSave(textareaRef.current?.value ?? '')
     setError(err)
     if (!err) {
+      setBodyDirty(false)
       setSavedFlash(true)
       setTimeout(() => setSavedFlash(false), 1500)
     }
@@ -70,17 +77,30 @@ export default function EditorPane({
   saveRef.current = save
 
   useEffect(() => {
-    setDraft(text)
     setTitleDraft(node?.title ?? '')
+    setBodyDirty(false)
     setError(null)
   }, [node?.uuid, node?.title, text])
 
-  // Tier 1 auto-save: commit after AUTOSAVE_IDLE_MS of no edits.
+  // Tier 1 auto-save for the TITLE (short — cheap to keep controlled): commit
+  // after AUTOSAVE_IDLE_MS of no edits. The BODY arms its own timer in onBody,
+  // so body typing never re-renders.
   useEffect(() => {
-    if (!modified) return
+    if (!titleChanged) return
     const t = setTimeout(() => saveRef.current(), AUTOSAVE_IDLE_MS)
     return () => clearTimeout(t)
-  }, [draft, titleDraft, modified])
+  }, [titleDraft, titleChanged])
+
+  // Clear the body auto-save timer on unmount.
+  useEffect(() => () => void (bodyTimer.current && clearTimeout(bodyTimer.current)), [])
+
+  // Body keystroke: flag dirty once, and (re)arm the idle auto-save — without
+  // putting the text into React state, so typing stays native-fast.
+  const onBody = () => {
+    if (!bodyDirty) setBodyDirty(true)
+    if (bodyTimer.current) clearTimeout(bodyTimer.current)
+    bodyTimer.current = setTimeout(() => saveRef.current(), AUTOSAVE_IDLE_MS)
+  }
 
   const startAddComment = () => {
     const { start, end } = selectionRef.current
@@ -90,7 +110,7 @@ export default function EditorPane({
     }
     // Commit a pending body edit first so these offsets match the saved projection.
     if (bodyChanged) {
-      const err = onSave(draft)
+      const err = onSave(textareaRef.current?.value ?? '')
       if (err) {
         setError(err)
         return
@@ -220,9 +240,10 @@ export default function EditorPane({
       ) : (
         <>
           <textarea
+            key={node.uuid}
             ref={textareaRef}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            defaultValue={text}
+            onChange={onBody}
             onSelect={(e) =>
               (selectionRef.current = {
                 start: e.currentTarget.selectionStart,
