@@ -312,7 +312,6 @@ export default function OpenScreen({
       <input
         ref={folderRef}
         type="file"
-        // @ts-expect-error webkitdirectory is non-standard but widely supported
         webkitdirectory=""
         multiple
         className="hidden"
