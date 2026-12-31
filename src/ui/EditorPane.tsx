@@ -162,29 +162,33 @@ export default function EditorPane({
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex items-center gap-3 border-b border-edge px-4 py-2">
-        <span className="shrink-0 text-lg">{isFolder ? '📁' : '📄'}</span>
-        <input
-          value={titleDraft}
-          onChange={(e) => setTitleDraft(e.target.value)}
-          onBlur={save}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault()
-              save()
-            } else if (e.key === 'Escape') {
-              setTitleDraft(node.title)
-              ;(e.target as HTMLInputElement).blur()
-            }
-          }}
-          aria-label="Document title"
-          placeholder="(untitled)"
-          className={`min-w-0 flex-1 rounded bg-transparent px-1 py-0.5 font-medium text-ink outline-none hover:bg-surface/50 focus:bg-surface focus:ring-1 focus:ring-accent ${
-            titleChanged ? 'ring-1 ring-accent' : ''
-          }`}
-        />
-        <span className="hidden shrink-0 truncate text-xs text-ink-faint sm:inline">{node.uuid}</span>
-        <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-2">
+      {/* Wraps: when the pane is narrow (phone, portrait tablet) the buttons drop
+          to a second row instead of crushing the title. */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-edge px-4 py-2">
+        <div className="flex min-w-48 flex-1 items-center gap-3">
+          <span className="shrink-0 text-lg">{isFolder ? '📁' : '📄'}</span>
+          <input
+            value={titleDraft}
+            onChange={(e) => setTitleDraft(e.target.value)}
+            onBlur={save}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                save()
+              } else if (e.key === 'Escape') {
+                setTitleDraft(node.title)
+                ;(e.target as HTMLInputElement).blur()
+              }
+            }}
+            aria-label="Document title"
+            placeholder="(untitled)"
+            className={`min-w-0 flex-1 rounded bg-transparent px-1 py-0.5 font-medium text-ink outline-none hover:bg-surface/50 focus:bg-surface focus:ring-1 focus:ring-accent ${
+              titleChanged ? 'ring-1 ring-accent' : ''
+            }`}
+          />
+        </div>
+        <span className="hidden shrink-0 truncate text-xs text-ink-faint xl:inline">{node.uuid}</span>
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           {!isFixedRoot(node.type) && (
             <>
               <button
