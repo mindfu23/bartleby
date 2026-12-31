@@ -10,7 +10,7 @@ import {
 } from './app/localfs'
 import { saveRecovery, loadRecovery, clearRecovery, type RecoveryRecord } from './app/recovery'
 import {
-  uploadProject,
+  saveProjectCopy,
   saveProjectInPlace,
   saveProjectDelta,
   projectHashes,
@@ -559,6 +559,9 @@ export default function App() {
     if (e instanceof DropboxError && /→ 401/.test(e.message)) {
       return 'Dropbox rejected the credential — Close and connect again.'
     }
+    if (e instanceof DropboxError && e.message.includes('insufficient_space')) {
+      return 'Dropbox save failed: your Dropbox is full. Free some space, then save again. Your changes are still here.'
+    }
     return `Dropbox save failed: ${e instanceof Error ? e.message : String(e)}`
   }
 
@@ -568,7 +571,13 @@ export default function App() {
     const dest = bartlebyCopyPath(dropbox.scrivPath)
     setSaveStatus('Saving a copy to Dropbox…')
     try {
-      await uploadProject(await getAccessToken(), dest, session.exportFiles(packageBaseName(dest)))
+      await saveProjectCopy(
+        await getAccessToken(),
+        dropbox.scrivPath,
+        dest,
+        session.exportFiles(packageBaseName(dest)),
+        { onProgress: (n, total) => setSaveStatus(`Saving a copy to Dropbox… file ${n} of ${total}`) },
+      )
       afterDropboxSave(`Saved copy → ${basename(dest)} ✓`)
     } catch (e) {
       setSaveStatus(dropboxErr(e))
@@ -612,7 +621,12 @@ export default function App() {
 
         const dest = conflictCopyPath(dropbox.scrivPath)
         setSaveStatus('Same document changed in both places — writing a conflict copy…')
-        await uploadProject(token, dest, session.exportFiles(packageBaseName(dest)))
+        await saveProjectCopy(
+          token,
+          dropbox.scrivPath,
+          dest,
+          session.exportFiles(packageBaseName(dest)),
+        )
         const names = titlesFor(session, new Set(collided))
         const why = session.hasBinderChanges()
           ? 'the binder changed here and the project changed there'
@@ -632,6 +646,15 @@ export default function App() {
         token,
         dropbox.scrivPath,
         session.exportFiles(packageBaseName(dropbox.scrivPath)),
+        {
+          onProgress: (n, total) => setSaveStatus(`Saving in place… file ${n} of ${total}`),
+          // Track our own writes in the base as they land, so retrying a save
+          // that died part-way isn't mistaken for a conflict with ourselves.
+          onWrote: (path, hash) => {
+            if (hash) dropbox.base.set(path, hash)
+            else dropbox.base.delete(path)
+          },
+        },
       )
       setDropbox({ ...dropbox, base: await projectHashes(token, dropbox.scrivPath) })
       afterDropboxSave('Saved in place to Dropbox ✓')
@@ -723,7 +746,7 @@ export default function App() {
           </button>
           {saveStatus && (
             <span
-              className={`text-xs ${saveStatus.startsWith('Save failed') ? 'text-red-400' : 'text-emerald-400'}`}
+              className={`min-w-0 text-xs [overflow-wrap:anywhere] ${/failed|rejected|^Dropbox:/.test(saveStatus) ? 'text-red-400' : 'text-emerald-400'}`}
             >
               {saveStatus}
             </span>

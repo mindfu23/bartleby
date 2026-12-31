@@ -1,6 +1,12 @@
-import { useEffect, useReducer, useState } from 'react'
+import { useEffect, useReducer, useRef, useState } from 'react'
 import { ProjectSession } from '../app/session'
-import { whoami, listScrivProjects, downloadProject, type DropboxProject } from '../app/dropboxio'
+import {
+  whoami,
+  browseFolder,
+  listScrivProjects,
+  downloadProject,
+  type DropboxProject,
+} from '../app/dropboxio'
 import { loadBrowseCache, saveBrowseCache, timeAgo } from '../app/browsecache'
 import {
   beginAuth,
@@ -23,9 +29,14 @@ export default function DropboxDialog({ onOpen, onClose }: Props) {
   useBackHandler(true, onClose)
   const [token, setToken] = useState('')
   const [showManual, setShowManual] = useState(false)
-  const [root, setRoot] = useState('/ebooks')
+  const [root, setRoot] = useState('')
   const [account, setAccount] = useState<string | null>(null)
   const [projects, setProjects] = useState<DropboxProject[] | null>(null)
+  const [folders, setFolders] = useState<DropboxProject[]>([])
+  /** set while a subfolder search is running or its results are showing */
+  const [search, setSearch] = useState<'running' | 'done' | null>(null)
+  /** only the newest listing may update the screen; older ones are stale */
+  const seq = useRef(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   /** epoch ms of the cached listing being shown, null once live */
@@ -40,30 +51,62 @@ export default function DropboxDialog({ onOpen, onClose }: Props) {
   const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e))
 
   /**
-   * List .scriv projects. `background` refreshes behind an already-shown cached
-   * list: no spinner, and a failure leaves the cached list in place rather than
-   * blanking the screen (being offline shouldn't hide your projects).
+   * Show one folder (a single request). `background` refreshes behind an
+   * already-shown cached list: no spinner, and a failure leaves the cached list
+   * in place rather than blanking the screen.
    */
   const browse = async (folder = root, background = false) => {
-    const dir = folder.trim() || ''
+    // Dropbox wants '' for the root and a leading slash everywhere else.
+    const trimmed = folder.trim().replace(/^\/+|\/+$/g, '')
+    const dir = trimmed ? `/${trimmed}` : ''
+    const mine = ++seq.current
+    setSearch(null)
     if (background) setRefreshing(true)
-    else setBusy(true)
-    if (!background) setError(null)
+    else {
+      setBusy(true)
+      setError(null)
+    }
     try {
       const t = await getAccessToken()
       const [who, list] = await Promise.all([
         account ? Promise.resolve(account) : whoami(t),
-        listScrivProjects(t, dir),
+        browseFolder(t, dir),
       ])
+      if (mine !== seq.current) return
       setAccount(who)
-      setProjects(list)
+      setRoot(dir)
+      setFolders(list.folders)
+      setProjects(list.projects)
       setCachedAt(null)
-      void saveBrowseCache({ root: dir, account: who, projects: list, at: Date.now() })
+      void saveBrowseCache({ root: dir, account: who, ...list, at: Date.now() })
     } catch (e) {
-      if (!background) fail(e)
+      if (!background && mine === seq.current) fail(e)
     } finally {
-      setBusy(false)
-      setRefreshing(false)
+      if (mine === seq.current) {
+        setBusy(false)
+        setRefreshing(false)
+      }
+    }
+  }
+
+  /** Look for projects in every subfolder too; matches appear as they're found. */
+  const searchSubfolders = async () => {
+    const mine = ++seq.current
+    const show = (list: DropboxProject[]) => {
+      if (mine === seq.current) setProjects(list)
+    }
+    setSearch('running')
+    setRefreshing(false)
+    setError(null)
+    setFolders([])
+    setProjects([])
+    setCachedAt(null)
+    try {
+      show(await listScrivProjects(await getAccessToken(), root, show))
+    } catch (e) {
+      if (mine === seq.current) fail(e)
+    } finally {
+      if (mine === seq.current) setSearch('done')
     }
   }
 
@@ -75,8 +118,9 @@ export default function DropboxDialog({ onOpen, onClose }: Props) {
       if (!alive || !cache) return
       setRoot(cache.root)
       setAccount(cache.account)
-      if (!isConnected() || cache.projects.length === 0) return
+      if (!isConnected()) return
       setProjects(cache.projects)
+      setFolders(cache.folders ?? [])
       setCachedAt(cache.at)
       void browse(cache.root, true)
     })()
@@ -104,6 +148,9 @@ export default function DropboxDialog({ onOpen, onClose }: Props) {
   }
 
   const open = async (p: DropboxProject) => {
+    seq.current++ // a listing still in flight must not touch the screen now
+    setSearch((v) => v && 'done')
+    setRefreshing(false)
     setBusy(true)
     setError(null)
     try {
@@ -130,15 +177,39 @@ export default function DropboxDialog({ onOpen, onClose }: Props) {
           <>
             <p className="mt-1 text-xs text-ink-soft">
               {account ? `Connected as ${account} · ` : ''}
-              {projects.length} project{projects.length === 1 ? '' : 's'} in {root}
+              {projects.length} project{projects.length === 1 ? '' : 's'}{' '}
+              {search ? 'in and below' : 'in'} {root || 'your Dropbox'}
+              {search === 'running' && <span className="text-ink-faint"> · searching…</span>}
               {refreshing && <span className="text-ink-faint"> · refreshing…</span>}
               {!refreshing && cachedAt !== null && (
                 <span className="text-ink-faint"> · from {timeAgo(cachedAt)}</span>
               )}
             </p>
             <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
-              {projects.length === 0 && (
-                <p className="text-sm text-ink-faint">No .scriv projects found in that folder.</p>
+              {(root !== '' || search) && (
+                <button
+                  disabled={busy}
+                  onClick={() => browse(search ? root : root.slice(0, root.lastIndexOf('/')))}
+                  className="flex w-full items-center gap-2 rounded px-3 py-2 text-left text-sm text-ink-soft hover:bg-surface disabled:opacity-40"
+                >
+                  {search ? '← Back to folders' : '↑ Up one folder'}
+                </button>
+              )}
+              {folders.map((f) => (
+                <button
+                  key={f.path}
+                  disabled={busy}
+                  onClick={() => browse(f.path)}
+                  className="flex w-full items-center gap-2 rounded px-3 py-2 text-left text-sm text-ink-soft hover:bg-surface disabled:opacity-40"
+                >
+                  <span className="shrink-0">📁</span>
+                  <span className="truncate">{f.name}</span>
+                </button>
+              ))}
+              {projects.length === 0 && search !== 'running' && (
+                <p className="px-3 py-2 text-sm text-ink-faint">
+                  No .scriv projects {search ? 'found here or in its subfolders.' : 'directly in this folder.'}
+                </p>
               )}
               {projects.map((p) => (
                 <button
@@ -152,11 +223,20 @@ export default function DropboxDialog({ onOpen, onClose }: Props) {
                 </button>
               ))}
             </div>
+            {!search && folders.length > 0 && (
+              <button
+                disabled={busy}
+                onClick={searchSubfolders}
+                className="mt-2 self-start rounded border border-edge px-3 py-1.5 text-sm text-ink hover:bg-surface disabled:opacity-40"
+              >
+                Search all subfolders
+              </button>
+            )}
             <button
               onClick={() => setProjects(null)}
               className="mt-2 self-start text-xs text-ink-soft hover:text-accent"
             >
-              ← choose a different folder
+              ← type a folder path, or disconnect
             </button>
           </>
         ) : connected ? (
@@ -167,11 +247,11 @@ export default function DropboxDialog({ onOpen, onClose }: Props) {
                 : 'Using a pasted token (expires in about 4 hours).'}
             </p>
             <label className="mt-3 block text-sm text-ink-soft">
-              Folder to search
+              Folder to open
               <input
                 value={root}
                 onChange={(e) => setRoot(e.target.value)}
-                placeholder="/ebooks"
+                placeholder="blank = all of Dropbox"
                 className="mt-1 w-full rounded border border-edge bg-surface px-3 py-2 text-ink outline-none focus:border-accent"
               />
             </label>
@@ -238,11 +318,11 @@ export default function DropboxDialog({ onOpen, onClose }: Props) {
                   />
                 </label>
                 <label className="mt-2 block text-sm text-ink-soft">
-                  Folder to search
+                  Folder to open
                   <input
                     value={root}
                     onChange={(e) => setRoot(e.target.value)}
-                    placeholder="/ebooks"
+                    placeholder="blank = all of Dropbox"
                     className="mt-1 w-full rounded border border-edge bg-surface px-3 py-2 text-ink outline-none focus:border-accent"
                   />
                 </label>

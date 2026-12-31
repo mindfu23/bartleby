@@ -16,6 +16,8 @@ export interface BrowseCache {
   root: string
   account: string | null
   projects: DropboxProject[]
+  /** subfolders of `root` (absent in caches written before folder browsing) */
+  folders?: DropboxProject[]
   /** epoch ms of the last successful listing */
   at: number
 }

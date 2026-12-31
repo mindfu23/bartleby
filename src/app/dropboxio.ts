@@ -91,12 +91,60 @@ export function uploadRank(rel: string): number {
 
 export class DropboxError extends Error {}
 
-async function rpc(token: string, path: string, body: unknown): Promise<any> {
-  const res = await fetch(`${API}${path}`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+const MAX_ATTEMPTS = 4
+
+/**
+ * Every Dropbox request goes through here: one timing line per request in the
+ * console (visible in logcat; never paths or credentials), plus retries.
+ *
+ * 429 means Dropbox did NOT apply the request, so it is always safe to repeat.
+ * After a network drop or a 5xx we can't know, so only `idempotent` requests
+ * are repeated: retrying a folder copy could mint a second backup.
+ */
+async function send(
+  token: string,
+  label: string,
+  url: string,
+  init: { headers?: Record<string, string>; body?: BodyInit },
+  idempotent = true,
+): Promise<Response> {
+  for (let attempt = 1; ; attempt++) {
+    const t0 = Date.now()
+    const last = attempt >= MAX_ATTEMPTS
+    let wait = 500 * 2 ** (attempt - 1)
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, ...init.headers },
+        body: init.body,
+      })
+      if (res.ok) {
+        console.info(`[dropbox] ${label} ok ${Date.now() - t0}ms`)
+        return res
+      }
+      console.warn(`[dropbox] ${label} HTTP ${res.status} ${Date.now() - t0}ms attempt ${attempt}`)
+      const retryable = res.status === 429 || (idempotent && res.status >= 500)
+      if (!retryable || last) return res
+      const after = Number(res.headers?.get('Retry-After'))
+      if (after > 0) wait = Math.min(after, 30) * 1000
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e)
+      console.warn(`[dropbox] ${label} network error ${Date.now() - t0}ms attempt ${attempt}: ${why}`)
+      if (!idempotent || last) throw new DropboxError(`${label} → no connection to Dropbox (${why})`)
+    }
+    await sleep(wait)
+  }
+}
+
+async function rpc(token: string, path: string, body: unknown, idempotent = true): Promise<any> {
+  const res = await send(
+    token,
+    path,
+    `${API}${path}`,
+    { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+    idempotent,
+  )
   if (!res.ok) throw new DropboxError(`${path} → ${res.status}: ${await res.text()}`)
   return res.json()
 }
@@ -141,10 +189,7 @@ async function listAll(token: string, root: string): Promise<any[]> {
 
 /** Validate a token and return the account's display name. */
 export async function whoami(token: string): Promise<string> {
-  const res = await fetch(`${API}/users/get_current_account`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
-  })
+  const res = await send(token, 'get_current_account', `${API}/users/get_current_account`, {})
   if (!res.ok) throw new DropboxError(`Token check → ${res.status}: ${await res.text()}`)
   const acct = await res.json()
   return acct?.name?.display_name ?? 'Dropbox user'
@@ -155,7 +200,28 @@ export interface DropboxProject {
   name: string
 }
 
-/** List the `.scriv` projects under a Dropbox folder. */
+const byName = (a: DropboxProject, b: DropboxProject) => a.name.localeCompare(b.name)
+
+export interface DropboxFolder {
+  folders: DropboxProject[]
+  projects: DropboxProject[]
+}
+
+/** One folder's subfolders and `.scriv` projects: a single request, so browsing
+ *  stays fast however large the Dropbox is. `''` is the Dropbox root. */
+export async function browseFolder(token: string, path: string): Promise<DropboxFolder> {
+  const out: DropboxFolder = { folders: [], projects: [] }
+  for (const e of await listFolder(token, path)) {
+    if (e['.tag'] !== 'folder') continue
+    const item = { path: e.path_display as string, name: e.name as string }
+    const isProject = item.name.toLowerCase().endsWith('.scriv')
+    ;(isProject ? out.projects : out.folders).push(item)
+  }
+  out.folders.sort(byName)
+  out.projects.sort(byName)
+  return out
+}
+
 /** How many folder levels below `root` to search for projects. */
 const SEARCH_DEPTH = 4
 
@@ -166,16 +232,21 @@ const SEARCH_DEPTH = 4
  * recursive listing would enumerate every content.rtf inside every project
  * (thousands of entries, many pages) just to find folders by name. Sibling
  * folders are listed concurrently, so this is a few fast requests instead of a
- * full-tree crawl.
+ * full-tree crawl. It is still one request per folder, so `onFound` reports
+ * matches as they arrive instead of making the user wait for the whole walk.
  */
-export async function listScrivProjects(token: string, root: string): Promise<DropboxProject[]> {
+export async function listScrivProjects(
+  token: string,
+  root: string,
+  onFound?: (soFar: DropboxProject[]) => void,
+): Promise<DropboxProject[]> {
   const found: DropboxProject[] = []
   let level = [root]
   for (let depth = 0; depth <= SEARCH_DEPTH && level.length > 0; depth++) {
-    const batches = await mapLimit(level, 6, (p) => listFolder(token, p))
     const next: string[] = []
-    for (const entries of batches) {
-      for (const e of entries) {
+    await mapLimit(level, 6, async (p) => {
+      const before = found.length
+      for (const e of await listFolder(token, p)) {
         if (e['.tag'] !== 'folder') continue
         if (String(e.name).toLowerCase().endsWith('.scriv')) {
           found.push({ path: e.path_display as string, name: e.name as string })
@@ -183,10 +254,11 @@ export async function listScrivProjects(token: string, root: string): Promise<Dr
           next.push(e.path_display as string) // ordinary folder — look inside
         }
       }
-    }
+      if (found.length > before) onFound?.([...found].sort(byName))
+    })
     level = next
   }
-  return found.sort((a, b) => a.name.localeCompare(b.name))
+  return found.sort(byName)
 }
 
 /** Current server file→content-hash map for a project (base for conflict detection). */
@@ -203,9 +275,8 @@ export interface DownloadedProject {
 
 /** Download a `.scriv` into a root-prefixed path→bytes map + its base hashes. */
 async function downloadOne(token: string, path: string): Promise<Uint8Array> {
-  const res = await fetch(`${CONTENT}/files/download`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Dropbox-API-Arg': apiArg({ path }) },
+  const res = await send(token, 'download', `${CONTENT}/files/download`, {
+    headers: { 'Dropbox-API-Arg': apiArg({ path }) },
   })
   if (!res.ok) throw new DropboxError(`download ${path} → ${res.status}`)
   return new Uint8Array(await res.arrayBuffer())
@@ -213,9 +284,8 @@ async function downloadOne(token: string, path: string): Promise<Uint8Array> {
 
 /** The whole folder in ONE request. Capped by Dropbox at 20GB / 10,000 files. */
 async function downloadFolderZip(token: string, path: string): Promise<ArrayBuffer> {
-  const res = await fetch(`${CONTENT}/files/download_zip`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Dropbox-API-Arg': apiArg({ path }) },
+  const res = await send(token, 'download_zip', `${CONTENT}/files/download_zip`, {
+    headers: { 'Dropbox-API-Arg': apiArg({ path }) },
   })
   if (!res.ok) throw new DropboxError(`download_zip → ${res.status}: ${await res.text()}`)
   return res.arrayBuffer()
@@ -256,37 +326,104 @@ export async function downloadProject(token: string, scrivPath: string): Promise
   return { files, hashes }
 }
 
+const HASH_BLOCK = 4 * 1024 * 1024
+
+/** Dropbox's `content_hash`: SHA-256 over the concatenated SHA-256 of each 4 MB
+ *  block. Lets us tell which files the server already has without sending them. */
+export async function contentHash(bytes: Uint8Array): Promise<string> {
+  const blocks = Math.ceil(bytes.length / HASH_BLOCK)
+  const digests = new Uint8Array(blocks * 32)
+  for (let i = 0; i < blocks; i++) {
+    const block = bytes.slice(i * HASH_BLOCK, (i + 1) * HASH_BLOCK)
+    digests.set(new Uint8Array(await crypto.subtle.digest('SHA-256', block)), i * 32)
+  }
+  const all = new Uint8Array(await crypto.subtle.digest('SHA-256', digests))
+  return [...all].map((b) => b.toString(16).padStart(2, '0')).join('')
+}
+
 async function uploadOne(token: string, path: string, bytes: Uint8Array): Promise<void> {
-  const res = await fetch(`${CONTENT}/files/upload`, {
-    method: 'POST',
+  const res = await send(token, `upload ${bytes.length} bytes`, `${CONTENT}/files/upload`, {
     headers: {
-      Authorization: `Bearer ${token}`,
       'Dropbox-API-Arg': apiArg({ path, mode: 'overwrite', mute: true }),
       'Content-Type': 'application/octet-stream',
     },
-    body: bytes,
+    body: bytes as BodyInit,
   })
   if (!res.ok) throw new DropboxError(`upload ${path} → ${res.status}: ${await res.text()}`)
 }
 
-/** Upload an exported map into a fresh/copy destination (no orphan cleanup needed). */
-export async function uploadProject(
+/** Delete one file; already being gone counts as success. */
+async function deleteOne(token: string, path: string): Promise<void> {
+  try {
+    await rpc(token, '/files/delete_v2', { path })
+  } catch (e) {
+    if (!(e instanceof DropboxError && e.message.includes('not_found'))) throw e
+  }
+}
+
+export interface SaveHooks {
+  /** Called before each upload, 1-based. */
+  onProgress?: (n: number, total: number) => void
+  /** Called after each change lands: the file's new hash, or null if deleted.
+   *  Lets the caller keep its conflict base true if the save dies part-way, so
+   *  a retry doesn't mistake our own uploads for someone else's edits. */
+  onWrote?: (pathLower: string, hash: string | null) => void
+}
+
+/** Upload only the files whose content differs from `server`, in safe order. */
+async function uploadChanged(
   token: string,
-  destScrivPath: string,
+  scrivPath: string,
   files: Map<string, Uint8Array>,
+  server: Map<string, string>,
+  hooks: SaveHooks,
 ): Promise<void> {
-  for (const [rel, bytes] of files) await uploadOne(token, `${destScrivPath}/${rel}`, bytes)
+  const changed: { path: string; rel: string; bytes: Uint8Array; hash: string }[] = []
+  for (const [rel, bytes] of files) {
+    const path = `${scrivPath}/${rel}`
+    const hash = await contentHash(bytes)
+    if (server.get(path.toLowerCase()) !== hash) changed.push({ path, rel, bytes, hash })
+  }
+  changed.sort((a, b) => uploadRank(a.rel) - uploadRank(b.rel))
+  console.info(`[dropbox] save: ${changed.length} of ${files.size} files changed`)
+  for (const [i, f] of changed.entries()) {
+    hooks.onProgress?.(i + 1, changed.length)
+    await uploadOne(token, f.path, f.bytes)
+    hooks.onWrote?.(f.path.toLowerCase(), f.hash)
+  }
+}
+
+/**
+ * Write an export to a sibling copy of the project at `sourcePath`.
+ *
+ * New destination: Dropbox duplicates the source server-side, then we send only
+ * the differences and drop leftovers (the source-named .scrivx, stale caches).
+ * Existing destination: update changed files but delete nothing, since it may
+ * hold documents added there since.
+ */
+export async function saveProjectCopy(
+  token: string,
+  sourcePath: string,
+  destPath: string,
+  files: Map<string, Uint8Array>,
+  hooks: SaveHooks = {},
+): Promise<void> {
+  let existing: Map<string, string> | null = null
+  try {
+    existing = await projectHashes(token, destPath)
+  } catch (e) {
+    if (!(e instanceof DropboxError && e.message.includes('not_found'))) throw e
+  }
+  if (existing) return uploadChanged(token, destPath, files, existing, hooks)
+  await rpc(token, '/files/copy_v2', { from_path: sourcePath, to_path: destPath }, false)
+  await saveProjectInPlace(token, destPath, files, hooks)
 }
 
 /** Server-side copy of a whole folder (cheap backup). Auto-renames on collision. */
 export async function copyFolder(token: string, from: string, to: string): Promise<void> {
-  await rpc(token, '/files/copy_v2', { from_path: from, to_path: to, autorename: true })
+  await rpc(token, '/files/copy_v2', { from_path: from, to_path: to, autorename: true }, false)
 }
 
-/**
- * Overwrite a project in place: ordered upload (content → scrivx → docs.checksum),
- * then delete server files no longer in the export (stale caches, removed docs).
- */
 /**
  * Write a PARTIAL change-set into an existing project: uploads `writes`, then
  * removes `deletes`. Unlike saveProjectInPlace this does NO orphan cleanup —
@@ -310,18 +447,23 @@ export async function saveProjectDelta(
   }
 }
 
+/**
+ * Make the server project match the export: upload the files that differ
+ * (content → scrivx → docs.checksum), then delete server files no longer in the
+ * export (stale caches, removed docs).
+ */
 export async function saveProjectInPlace(
   token: string,
   scrivPath: string,
   files: Map<string, Uint8Array>,
+  hooks: SaveHooks = {},
 ): Promise<void> {
   const desired = new Set([...files.keys()].map((rel) => `${scrivPath}/${rel}`.toLowerCase()))
-  const serverBefore = (await listAll(token, scrivPath)).filter((e) => e['.tag'] === 'file')
-
-  const ordered = [...files.entries()].sort(([a], [b]) => uploadRank(a) - uploadRank(b))
-  for (const [rel, bytes] of ordered) await uploadOne(token, `${scrivPath}/${rel}`, bytes)
-
-  for (const f of serverBefore) {
-    if (!desired.has(f.path_lower)) await rpc(token, '/files/delete_v2', { path: f.path_display })
+  const server = await projectHashes(token, scrivPath)
+  await uploadChanged(token, scrivPath, files, server, hooks)
+  for (const path of server.keys()) {
+    if (desired.has(path)) continue
+    await deleteOne(token, path)
+    hooks.onWrote?.(path, null)
   }
 }
