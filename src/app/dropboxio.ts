@@ -42,7 +42,6 @@ export const packageBaseName = (p: string) =>
 /** Non-destructive save target. */
 export const bartlebyCopyPath = (p: string) => siblingPath(p, '-bartleby')
 export const conflictCopyPath = (p: string) => siblingPath(p, ' (Bartleby conflict)')
-export const backupCopyPath = (p: string) => siblingPath(p, ' (Bartleby backup)')
 
 /**
  * Is the project currently open in Scrivener? Scrivener writes `Files/user.lock`
@@ -249,6 +248,7 @@ export async function listScrivProjects(
       for (const e of await listFolder(token, p)) {
         if (e['.tag'] !== 'folder') continue
         if (String(e.name).toLowerCase().endsWith('.scriv')) {
+          if (p.toLowerCase().startsWith(`${APP_FOLDER.toLowerCase()}/`)) continue // our backups
           found.push({ path: e.path_display as string, name: e.name as string })
         } else {
           next.push(e.path_display as string) // ordinary folder — look inside
@@ -368,15 +368,103 @@ export interface SaveHooks {
    *  Lets the caller keep its conflict base true if the save dies part-way, so
    *  a retry doesn't mistake our own uploads for someone else's edits. */
   onWrote?: (pathLower: string, hash: string | null) => void
+  /** Called once before anything is overwritten or deleted, with the affected
+   *  root-relative paths and the server's current hashes. If it throws, the save
+   *  stops with nothing changed. */
+  beforeWrite?: (rels: string[], server: Map<string, string>) => Promise<void>
 }
 
-/** Upload only the files whose content differs from `server`, in safe order. */
+/**
+ * The server's current bytes for `rels` (null = not there). Uses in-memory
+ * copies when their hash proves they ARE the server's version, and downloads
+ * otherwise, so a backup can never quietly hold the wrong version.
+ */
+export async function previousVersions(
+  token: string,
+  scrivPath: string,
+  rels: string[],
+  server: Map<string, string>,
+  known: Map<string, Uint8Array>,
+): Promise<Map<string, Uint8Array | null>> {
+  const pairs = await mapLimit(rels, 4, async (rel): Promise<[string, Uint8Array | null]> => {
+    const path = `${scrivPath}/${rel}`
+    const hash = server.get(path.toLowerCase())
+    if (!hash) return [rel, null]
+    const have = known.get(rel)
+    if (have && (await contentHash(have)) === hash) return [rel, have]
+    const bytes = await downloadOne(token, path)
+    if ((await contentHash(bytes)) !== hash) {
+      throw new DropboxError('the project changed in Dropbox while saving. Nothing was overwritten; please save again.')
+    }
+    return [rel, bytes]
+  })
+  return new Map(pairs)
+}
+
+/** Bartleby's own files live in the conventional Apps folder. */
+const APP_FOLDER = '/Apps/Bartleby'
+const FULL_BACKUP_DAYS = 7
+
+/** `/ebooks/Novel.scriv` → `/Apps/Bartleby/Backups/ebooks/Novel`. Mirrors the
+ *  whole path so same-named projects can't share a backup. */
+export const fullBackupDir = (scrivPath: string) =>
+  `${APP_FOLDER}/Backups${scrivPath.replace(/\.scriv$/i, '')}`
+
+/**
+ * Keep ONE full copy of the project in Dropbox, refreshed weekly; the small
+ * per-save backups cover everything in between. The dated folder holds the
+ * package under its own name, so it opens in Scrivener as is.
+ * Returns false if there was no room for it.
+ */
+export async function refreshFullBackup(
+  token: string,
+  scrivPath: string,
+  now = new Date(),
+): Promise<boolean> {
+  const dir = fullBackupDir(scrivPath)
+  let dated: string[] = []
+  try {
+    dated = (await listFolder(token, dir))
+      .filter((e) => e['.tag'] === 'folder' && /^\d{4}-\d\d-\d\d$/.test(e.name))
+      .map((e) => e.name as string)
+      .sort()
+  } catch (e) {
+    if (!(e instanceof DropboxError && e.message.includes('not_found'))) throw e
+  }
+  const newest = dated[dated.length - 1]
+  if (newest && now.getTime() - Date.parse(newest) < FULL_BACKUP_DAYS * 86_400_000) return true
+
+  const today = [now.getFullYear(), now.getMonth() + 1, now.getDate()]
+    .map((n) => String(n).padStart(2, '0'))
+    .join('-')
+  const name = scrivPath.slice(scrivPath.lastIndexOf('/') + 1)
+  try {
+    await rpc(
+      token,
+      '/files/copy_v2',
+      { from_path: scrivPath, to_path: `${dir}/${today}/${name}`, autorename: false },
+      false,
+    )
+  } catch (e) {
+    if (e instanceof DropboxError && e.message.includes('insufficient_space')) return false
+    throw e
+  }
+  // Only after the new copy exists. A leftover is harmless, so don't fail on it.
+  for (const old of dated) {
+    if (old !== today) await deleteOne(token, `${dir}/${old}`).catch(() => {})
+  }
+  return true
+}
+
+/** Upload only the files whose content differs from `server`, in safe order.
+ *  `deletes` (lowercased paths) is only announced to `beforeWrite`, not acted on. */
 async function uploadChanged(
   token: string,
   scrivPath: string,
   files: Map<string, Uint8Array>,
   server: Map<string, string>,
   hooks: SaveHooks,
+  deletes: string[] = [],
 ): Promise<void> {
   const changed: { path: string; rel: string; bytes: Uint8Array; hash: string }[] = []
   for (const [rel, bytes] of files) {
@@ -386,6 +474,10 @@ async function uploadChanged(
   }
   changed.sort((a, b) => uploadRank(a.rel) - uploadRank(b.rel))
   console.info(`[dropbox] save: ${changed.length} of ${files.size} files changed`)
+  await hooks.beforeWrite?.(
+    [...changed.map((f) => f.rel), ...deletes.map((p) => p.slice(scrivPath.length + 1))],
+    server,
+  )
   for (const [i, f] of changed.entries()) {
     hooks.onProgress?.(i + 1, changed.length)
     await uploadOne(token, f.path, f.bytes)
@@ -417,11 +509,6 @@ export async function saveProjectCopy(
   if (existing) return uploadChanged(token, destPath, files, existing, hooks)
   await rpc(token, '/files/copy_v2', { from_path: sourcePath, to_path: destPath }, false)
   await saveProjectInPlace(token, destPath, files, hooks)
-}
-
-/** Server-side copy of a whole folder (cheap backup). Auto-renames on collision. */
-export async function copyFolder(token: string, from: string, to: string): Promise<void> {
-  await rpc(token, '/files/copy_v2', { from_path: from, to_path: to, autorename: true }, false)
 }
 
 /**
@@ -460,9 +547,9 @@ export async function saveProjectInPlace(
 ): Promise<void> {
   const desired = new Set([...files.keys()].map((rel) => `${scrivPath}/${rel}`.toLowerCase()))
   const server = await projectHashes(token, scrivPath)
-  await uploadChanged(token, scrivPath, files, server, hooks)
-  for (const path of server.keys()) {
-    if (desired.has(path)) continue
+  const deletes = [...server.keys()].filter((path) => !desired.has(path))
+  await uploadChanged(token, scrivPath, files, server, hooks, deletes)
+  for (const path of deletes) {
     await deleteOne(token, path)
     hooks.onWrote?.(path, null)
   }

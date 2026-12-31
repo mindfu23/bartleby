@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ProjectSession, type BinderNode, type MovePosition } from './app/session'
 import { exportZip } from './app/zipio'
 import { writeProjectDelta } from './app/fsio'
@@ -15,10 +15,10 @@ import {
   saveProjectDelta,
   projectHashes,
   hashesEqual,
-  copyFolder,
+  refreshFullBackup,
+  previousVersions,
   bartlebyCopyPath,
   conflictCopyPath,
-  backupCopyPath,
   packageBaseName,
   isLockedByScrivener,
   changedDocUuids,
@@ -26,6 +26,8 @@ import {
   DropboxError,
 } from './app/dropboxio'
 import { getAccessToken, DropboxAuthError } from './app/dropboxauth'
+import { addBackup, filesToBackUp, type DocVersion } from './app/backups'
+import HistoryDialog from './ui/HistoryDialog'
 import { isNative } from './app/storage'
 import OpenScreen from './ui/OpenScreen'
 import BinderTree, { isFolderType } from './ui/BinderTree'
@@ -86,6 +88,12 @@ export default function App() {
     base: Map<string, string>
   } | null>(null)
   const [showDbxSave, setShowDbxSave] = useState(false)
+  const [showHistory, setShowHistory] = useState(false)
+  // bump to remount the editor after a restore (its text lives in the DOM)
+  const [restores, setRestores] = useState(0)
+  // What we last wrote to Dropbox from this session, so the next save can back
+  // up those files without downloading them again.
+  const lastSaved = useRef<{ session: ProjectSession; files: Map<string, Uint8Array> } | null>(null)
   // What the server looks like right now vs when we opened. Refreshed on
   // resume/focus + a slow timer, so divergence surfaces while there's still a
   // cheap decision to make — not an hour later at save time.
@@ -585,6 +593,51 @@ export default function App() {
     }
   }
 
+  /** Keep the versions a save is about to replace. Throws → the save stops. */
+  const backUpBeforeWrite =
+    (token: string, scrivPath: string) =>
+    async (rels: string[], server: Map<string, string>) => {
+      const wanted = filesToBackUp(rels)
+      if (wanted.length === 0) return
+      const known =
+        lastSaved.current?.session === session
+          ? lastSaved.current.files
+          : session.exportOriginalFiles()
+      const files = await previousVersions(token, scrivPath, wanted, server, known)
+      try {
+        await addBackup({
+          project: scrivPath.toLowerCase(),
+          replacedAt: Date.now(),
+          reason: 'save',
+          files,
+        })
+      } catch (e) {
+        console.warn('backup failed', e)
+        throw new DropboxError('couldn’t keep a backup on this device (is it out of space?). Nothing was overwritten.')
+      }
+    }
+
+  const restoreVersion = async (v: DocVersion): Promise<string | null> => {
+    if (!dropbox || !selected) return 'Open the document first.'
+    try {
+      // The text being replaced may never have been saved, so keep it too.
+      await addBackup({
+        project: dropbox.scrivPath.toLowerCase(),
+        replacedAt: Date.now(),
+        reason: 'restore',
+        files: session.docFiles(selected.uuid),
+      })
+      session.restoreDoc(selected.uuid, v.content, v.comments)
+    } catch (e) {
+      return `Couldn’t restore: ${e instanceof Error ? e.message : String(e)}`
+    }
+    setRestores((n) => n + 1)
+    refresh()
+    setSaveStatus('Earlier version restored here. Save to Dropbox to keep it.')
+    setTimeout(() => setSaveStatus(null), 7000)
+    return null
+  }
+
   const saveDropboxInPlace = async () => {
     if (!dropbox) return
     setShowDbxSave(false)
@@ -604,12 +657,13 @@ export default function App() {
         // .scrivx may hold renames/moves we can't see), so those still fork.
         if (collided.length === 0 && !session.hasBinderChanges()) {
           if (!backupDone) {
-            setSaveStatus('Backing up the current Dropbox version first…')
-            await copyFolder(token, dropbox.scrivPath, backupCopyPath(dropbox.scrivPath))
+            setSaveStatus('Checking the full backup…')
+            await refreshFullBackup(token, dropbox.scrivPath)
             setBackupDone(true)
           }
           setSaveStatus('Merging your changes into the newer Dropbox version…')
           const { writes, deletes } = session.exportRebase()
+          await backUpBeforeWrite(token, dropbox.scrivPath)([...writes.keys(), ...deletes], current)
           await saveProjectDelta(token, dropbox.scrivPath, writes, deletes)
           const names = titlesFor(session, theirs)
           // Our in-memory copy still lacks THEIR edits, so take the merged
@@ -637,17 +691,20 @@ export default function App() {
         )
         return
       }
+      let fullBackup = true
       if (!backupDone) {
-        setSaveStatus('Backing up the original first…')
-        await copyFolder(token, dropbox.scrivPath, backupCopyPath(dropbox.scrivPath))
+        setSaveStatus('Checking the full backup…')
+        fullBackup = await refreshFullBackup(token, dropbox.scrivPath)
         setBackupDone(true)
       }
       setSaveStatus('Saving in place…')
+      const out = session.exportFiles(packageBaseName(dropbox.scrivPath))
       await saveProjectInPlace(
         token,
         dropbox.scrivPath,
-        session.exportFiles(packageBaseName(dropbox.scrivPath)),
+        out,
         {
+          beforeWrite: backUpBeforeWrite(token, dropbox.scrivPath),
           onProgress: (n, total) => setSaveStatus(`Saving in place… file ${n} of ${total}`),
           // Track our own writes in the base as they land, so retrying a save
           // that died part-way isn't mistaken for a conflict with ourselves.
@@ -658,7 +715,12 @@ export default function App() {
         },
       )
       setDropbox({ ...dropbox, base: await projectHashes(token, dropbox.scrivPath) })
-      afterDropboxSave('Saved in place to Dropbox ✓')
+      lastSaved.current = { session, files: out }
+      afterDropboxSave(
+        fullBackup
+          ? 'Saved in place to Dropbox ✓'
+          : 'Saved in place to Dropbox ✓ (no room there for a full backup; earlier versions are kept on this device)',
+      )
     } catch (e) {
       // `base` may have moved on if some files landed; keep recovery in step.
       if (session.isDirty()) void saveRecovery(session.serialize(), { dropbox, local })
@@ -877,6 +939,7 @@ export default function App() {
               Kept mounted so an in-progress edit survives tab switches. */}
           <div className={`h-full ${mobileTab === 'write' ? 'block' : 'hidden'} md:block`}>
             <EditorPane
+              key={restores}
               node={selected}
               text={selected && !isFolderType(selected.type) ? session.readDoc(selected.uuid) : ''}
               comments={selected && !isFolderType(selected.type) ? session.getComments(selected.uuid) : []}
@@ -887,6 +950,7 @@ export default function App() {
               onDeleteComment={deleteComment}
               onMoveRequest={() => setShowMove(true)}
               onTrash={trashSelected}
+              onHistory={dropbox ? () => setShowHistory(true) : undefined}
             />
           </div>
 
@@ -957,6 +1021,16 @@ export default function App() {
         />
       )}
 
+      {showHistory && dropbox && selected && (
+        <HistoryDialog
+          project={dropbox.scrivPath.toLowerCase()}
+          node={selected}
+          currentText={session.readDoc(selected.uuid)}
+          onRestore={restoreVersion}
+          onClose={() => setShowHistory(false)}
+        />
+      )}
+
       {showDbxSave && dropbox && (
         <div
           className="fixed inset-0 z-20 flex items-center justify-center bg-black/60 p-4"
@@ -983,7 +1057,8 @@ export default function App() {
             >
               <div className="text-sm font-medium text-sky-100">Save in place (overwrite original)</div>
               <div className="text-xs text-ink-soft">
-                Backs up the original once, checks for changes made elsewhere (→ conflict copy if so), then overwrites.
+                Checks for changes made elsewhere, keeps the versions it replaces (see History), then
+                uploads only what changed.
               </div>
             </button>
             <button

@@ -3,8 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   browseFolder,
   contentHash,
-  copyFolder,
+  fullBackupDir,
   hashesEqual,
+  previousVersions,
+  refreshFullBackup,
   projectHashes,
   saveProjectCopy,
   saveProjectInPlace,
@@ -24,6 +26,7 @@ class FakeDropbox {
   files = new Map<string, Uint8Array>()
   uploads: string[] = []
   calls: string[] = []
+  full = false
   failUpload: (n: number) => 'network' | number | null = () => null
   private attempts = 0
   fetch = async (url: string, init: any) => {
@@ -39,7 +42,17 @@ class FakeDropbox {
       this.uploads.push(path)
       return ok({})
     }
+    if (ep === '/files/download') {
+      const { path } = JSON.parse(init.headers['Dropbox-API-Arg'])
+      return new Response(this.files.get(path) as BodyInit)
+    }
     const body = JSON.parse(init.body)
+    if (ep === '/files/list_folder' && !body.recursive) {
+      const kids = [...this.files.keys()].filter((p) => p.startsWith(`${body.path}/`))
+      if (!kids.length) return new Response('path/not_found/', { status: 409 })
+      const names = new Set(kids.map((p) => p.slice(body.path.length + 1).split('/')[0]))
+      return ok({ has_more: false, entries: [...names].map((name) => ({ '.tag': 'folder', name })) })
+    }
     if (ep === '/files/list_folder') {
       const hits = [...this.files].filter(([p]) => p.startsWith(`${body.path}/`))
       if (!hits.length) return new Response('path/not_found/', { status: 409 })
@@ -51,12 +64,15 @@ class FakeDropbox {
       })
     }
     if (ep === '/files/copy_v2') {
+      if (this.full) return new Response('to/insufficient_space', { status: 409 })
       for (const [p, b] of [...this.files])
         if (p.startsWith(`${body.from_path}/`)) this.files.set(p.replace(body.from_path, body.to_path), b)
       return ok({})
     }
     if (ep === '/files/delete_v2') {
-      for (const p of [...this.files.keys()]) if (p.toLowerCase() === body.path) this.files.delete(p)
+      const gone = body.path.toLowerCase()
+      for (const p of [...this.files.keys()])
+        if (p.toLowerCase() === gone || p.toLowerCase().startsWith(`${gone}/`)) this.files.delete(p)
       return ok({})
     }
     throw new Error(`unexpected ${ep}`)
@@ -158,11 +174,78 @@ describe('saving to Dropbox', () => {
     expect(dbx.calls).not.toContain('/files/copy_v2')
   })
 
-  it('does not repeat a backup copy after a network error', async () => {
-    let n = 0
-    vi.stubGlobal('fetch', async () => { n++; throw new TypeError('Failed to fetch') })
-    await expect(settle(copyFolder('t', SRC, '/e/b.scriv'))).rejects.toThrow()
-    expect(n).toBe(1)
+  it('announces exactly what it will replace, before touching anything', async () => {
+    const before = under(SRC)
+    let seen: string[] = []
+    const beforeWrite = async (rels: string[]) => {
+      seen = rels
+      expect(under(SRC)).toEqual(before)
+    }
+    await settle(saveProjectInPlace('t', SRC, out, { beforeWrite }))
+    expect(seen.map((r) => r.toLowerCase()).sort()).toEqual([
+      'files/data/d7/content.rtf', 'files/data/docs.checksum', 'files/search.indexes', 'novel.scrivx',
+    ])
+  })
+
+  it('overwrites nothing if the backup fails', async () => {
+    const before = under(SRC)
+    const beforeWrite = async () => { throw new Error('no room') }
+    await expect(settle(saveProjectInPlace('t', SRC, out, { beforeWrite }))).rejects.toThrow('no room')
+    expect(under(SRC)).toEqual(before)
+  })
+})
+
+describe('previousVersions', () => {
+  const rels = ['Files/Data/D7/content.rtf', 'Files/Data/NEW/content.rtf']
+  it('uses the in-memory copy when it matches the server, and downloads when it does not', async () => {
+    const server = await projectHashes('t', SRC)
+    const want = new Map<string, Uint8Array | null>([[rels[0], enc('doc 7')], [rels[1], null]])
+    dbx.calls = []
+    expect(await previousVersions('t', SRC, rels, server, new Map([[rels[0], enc('doc 7')]]))).toEqual(want)
+    expect(dbx.calls).toEqual([])
+    expect(await previousVersions('t', SRC, rels, server, new Map([[rels[0], enc('stale')]]))).toEqual(want)
+    expect(dbx.calls).toEqual(['/files/download'])
+  })
+  it('stops if the file changes on the server mid-save', async () => {
+    const server = await projectHashes('t', SRC)
+    dbx.files.set(`${SRC}/${rels[0]}`, enc('someone else'))
+    await expect(previousVersions('t', SRC, rels, server, new Map())).rejects.toThrow(/save again/)
+  })
+})
+
+describe('refreshFullBackup', () => {
+  const dir = fullBackupDir(SRC)
+  const day = (n: number) => new Date(2026, 11, n, 12)
+  const dates = () =>
+    [...new Set([...dbx.files.keys()].filter((p) => p.startsWith(dir)).map((p) => p.slice(dir.length + 1).split('/')[0]))]
+
+  it('keeps one dated copy that opens under its own name, refreshed weekly', async () => {
+    expect(dir).toBe('/Apps/Bartleby/Backups/e/Novel')
+    expect(await refreshFullBackup('t', SRC, day(1))).toBe(true)
+    expect(under(`${dir}/2026-12-01/Novel.scriv`)).toEqual(under(SRC))
+    await refreshFullBackup('t', SRC, day(5))
+    expect(dates()).toEqual(['2026-12-01'])
+    dbx.files.set(`${dir}/keep me/x.txt`, enc('user file'))
+    await refreshFullBackup('t', SRC, day(20))
+    expect(dates().sort()).toEqual(['2026-12-20', 'keep me'])
+  })
+
+  it('keeps the old copy, and does not throw, when Dropbox is full', async () => {
+    await refreshFullBackup('t', SRC, day(1))
+    dbx.full = true
+    expect(await refreshFullBackup('t', SRC, day(20))).toBe(false)
+    expect(dates()).toEqual(['2026-12-01'])
+  })
+
+  it('does not repeat the copy after a network error', async () => {
+    let copies = 0
+    vi.stubGlobal('fetch', async (url: string, init: any) => {
+      if (!url.includes('copy_v2')) return dbx.fetch(url, init)
+      copies++
+      throw new TypeError('Failed to fetch')
+    })
+    await expect(settle(refreshFullBackup('t', SRC, day(1)))).rejects.toThrow()
+    expect(copies).toBe(1)
   })
 })
 

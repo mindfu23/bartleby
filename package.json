@@ -38,6 +38,7 @@
     "@types/react": "^19.1.6",
     "@types/react-dom": "^19.1.5",
     "@vitejs/plugin-react": "^4.5.0",
+    "fake-indexeddb": "^6.2.9",
     "happy-dom": "^20.10.6",
     "postcss-preset-env": "^11.6.3",
     "tailwindcss": "^4.1.8",

@@ -16,6 +16,8 @@ interface Props {
   onDeleteComment: (id: string) => void
   onMoveRequest: () => void
   onTrash: () => void
+  /** Show earlier versions; absent when this project doesn't keep any. */
+  onHistory?: () => void
 }
 
 /** Scrivener stores comment colours as "r g b" floats 0–1. */
@@ -30,7 +32,7 @@ function scrivColorToCss(color: string): string {
 
 export default function EditorPane({
   node, text, comments, onSave, onRename, onAddComment, onEditComment, onDeleteComment,
-  onMoveRequest, onTrash,
+  onMoveRequest, onTrash, onHistory,
 }: Props) {
   const [titleDraft, setTitleDraft] = useState(node?.title ?? '')
   // The body textarea is UNCONTROLLED: its value lives in the DOM (read via
@@ -214,6 +216,15 @@ export default function EditorPane({
               className="rounded border border-edge px-3 py-1.5 text-sm text-ink hover:bg-surface"
             >
               Comment
+            </button>
+          )}
+          {!isFolder && onHistory && (
+            <button
+              onClick={onHistory}
+              title="Earlier versions of this document"
+              className="rounded border border-edge px-3 py-1.5 text-sm text-ink hover:bg-surface"
+            >
+              History
             </button>
           )}
           {modified && <span className="text-xs text-accent">unsaved changes</span>}

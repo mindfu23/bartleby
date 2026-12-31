@@ -85,6 +85,9 @@ interface DocState {
 
 export class SessionError extends Error {}
 
+/** Plain text of a content.rtf, for previews. */
+export const rtfPlainText = (bytes: Uint8Array): string => buildRunMap(bytesToLatin1(bytes)).plainText
+
 export class ProjectSession {
   readonly projectName: string
   private files: Map<string, Uint8Array>
@@ -216,6 +219,26 @@ export class ProjectSession {
     if (spans.length === 0) return
     const newRtf = spliceEdits(state.rtf, state.map, spans)
     this.storeDoc(uuid, newRtf)
+  }
+
+  /** A document's current files, for a backup taken before restoring over it. */
+  docFiles(uuid: string): Map<string, Uint8Array | null> {
+    return new Map(
+      [this.docPath(uuid), this.commentsPath(uuid)].map((p) => [p, this.files.get(p) ?? null]),
+    )
+  }
+
+  /**
+   * Put back an earlier version of a document, byte for byte, comments included.
+   * Only changes this session: nothing is written until the user saves.
+   */
+  restoreDoc(uuid: string, content: Uint8Array, comments: Uint8Array | null): void {
+    if (!findNode(this.model, uuid)) throw new SessionError('That document is no longer in the binder.')
+    const rtf = bytesToLatin1(content)
+    buildRunMap(rtf) // unreadable backup → throws here, before anything changes
+    this.storeDoc(uuid, rtf)
+    if (comments) this.files.set(this.commentsPath(uuid), comments)
+    else this.files.delete(this.commentsPath(uuid))
   }
 
   private storeDoc(uuid: string, rtf: string): void {

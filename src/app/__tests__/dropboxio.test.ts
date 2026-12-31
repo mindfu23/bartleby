@@ -4,7 +4,6 @@ import {
   projectKey,
   bartlebyCopyPath,
   conflictCopyPath,
-  backupCopyPath,
   hashesEqual,
   uploadRank,
   packageBaseName,
@@ -19,10 +18,9 @@ describe('dropboxio helpers', () => {
     expect(apiArg({ path: '/ebooks/café.scriv' })).toBe('{"path":"/ebooks/caf\\u00e9.scriv"}')
   })
 
-  it('sibling paths for copy / conflict / backup targets', () => {
+  it('sibling paths for copy / conflict targets', () => {
     expect(bartlebyCopyPath('/e/foo.scriv')).toBe('/e/foo-bartleby.scriv')
     expect(conflictCopyPath('/e/foo.scriv')).toBe('/e/foo (Bartleby conflict).scriv')
-    expect(backupCopyPath('/e/foo.scriv')).toBe('/e/foo (Bartleby backup).scriv')
   })
 
   it('hashesEqual detects any server-side change (conflict signal)', () => {
