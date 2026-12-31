@@ -15,10 +15,21 @@ const STORE = 'recovery'
 const KEY = 'current'
 const DB_VERSION = 1
 
+/** Where the project came from, so a restored session can be saved back there. */
+export interface RecoverySource {
+  /** `base` is the server file→hash map the edits started from. It must travel
+   *  with the edits: it is what lets a later save spot someone else's changes. */
+  dropbox?: { scrivPath: string; base: Map<string, string> } | null
+  /** On-device library project. */
+  local?: { name: string } | null
+}
+
 export interface RecoveryRecord {
   projectName: string
   savedAt: number
   snapshot: SessionSnapshot
+  /** absent in records written before this was tracked */
+  source?: RecoverySource
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -45,9 +56,17 @@ function tx<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequ
 }
 
 /** Persist the current working session. Best-effort; logs and swallows errors. */
-export async function saveRecovery(snapshot: SessionSnapshot): Promise<void> {
+export async function saveRecovery(
+  snapshot: SessionSnapshot,
+  source: RecoverySource,
+): Promise<void> {
   try {
-    const record: RecoveryRecord = { projectName: snapshot.projectName, savedAt: Date.now(), snapshot }
+    const record: RecoveryRecord = {
+      projectName: snapshot.projectName,
+      savedAt: Date.now(),
+      snapshot,
+      source,
+    }
     await tx('readwrite', (s) => s.put(record, KEY))
   } catch (e) {
     console.warn('recovery: save failed', e)

@@ -110,10 +110,10 @@ export default function App() {
   useEffect(() => {
     if (!session) return
     const t = setTimeout(() => {
-      if (session.isDirty()) void saveRecovery(session.serialize())
+      if (session.isDirty()) void saveRecovery(session.serialize(), { dropbox, local })
     }, 2000)
     return () => clearTimeout(t)
-  }, [session, version])
+  }, [session, version, dropbox, local])
 
   // Watch Dropbox for changes made elsewhere (e.g. Scrivener on the desktop)
   // while this project is open. Only while visible, so a backgrounded phone
@@ -156,7 +156,7 @@ export default function App() {
     if (!session) return
     const onHide = () => {
       if (document.visibilityState === 'hidden' && session.isDirty()) {
-        void saveRecovery(session.serialize())
+        void saveRecovery(session.serialize(), { dropbox, local })
       }
     }
     const onUnload = (e: BeforeUnloadEvent) => {
@@ -175,7 +175,7 @@ export default function App() {
     if (isNative()) {
       void import('@capacitor/app').then(({ App: CapApp }) =>
         CapApp.addListener('pause', () => {
-          if (session.isDirty()) void saveRecovery(session.serialize())
+          if (session.isDirty()) void saveRecovery(session.serialize(), { dropbox, local })
         }).then((h) => {
           removeNative = () => void h.remove()
         }),
@@ -187,15 +187,16 @@ export default function App() {
       window.removeEventListener('beforeunload', onUnload)
       removeNative?.()
     }
-  }, [session])
+  }, [session, dropbox, local])
 
   const closeProject = () => {
     if (!session) return
     // Keep a recovery copy only if there are unexported changes to lose.
     if (session.isDirty()) {
       const snapshot = session.serialize()
-      void saveRecovery(snapshot)
-      setRecovery({ projectName: snapshot.projectName, savedAt: Date.now(), snapshot })
+      const source = { dropbox, local }
+      void saveRecovery(snapshot, source)
+      setRecovery({ projectName: snapshot.projectName, savedAt: Date.now(), snapshot, source })
     } else {
       void clearRecovery()
       setRecovery(null)
@@ -227,8 +228,8 @@ export default function App() {
           if (!recovery) return
           setSession(ProjectSession.deserialize(recovery.snapshot))
           setDirHandle(null)
-          setDropbox(null)
-          setLocal(null)
+          setDropbox(recovery.source?.dropbox ?? null)
+          setLocal(recovery.source?.local ?? null)
           setBackupDone(false)
           setSaveStatus(null)
           setSelected(null)
@@ -659,6 +660,8 @@ export default function App() {
       setDropbox({ ...dropbox, base: await projectHashes(token, dropbox.scrivPath) })
       afterDropboxSave('Saved in place to Dropbox ✓')
     } catch (e) {
+      // `base` may have moved on if some files landed; keep recovery in step.
+      if (session.isDirty()) void saveRecovery(session.serialize(), { dropbox, local })
       setSaveStatus(dropboxErr(e))
     }
   }

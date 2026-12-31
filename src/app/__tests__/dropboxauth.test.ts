@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
 import {
   base64url,
   randomVerifier,
@@ -73,5 +73,63 @@ describe('needsRefresh', () => {
     const now = 1_000_000
     expect(needsRefresh(auth(now + 30_000), now)).toBe(true)
     expect(needsRefresh(auth(now + 120_000), now)).toBe(false)
+  })
+})
+
+describe('getAccessToken when the access token has expired', () => {
+  const KEY = 'bartleby-dropbox-auth'
+  let kv: Map<string, string>
+  let auth: typeof import('../dropboxauth')
+
+  beforeEach(async () => {
+    kv = new Map()
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => kv.get(k) ?? null,
+      setItem: (k: string, v: string) => void kv.set(k, v),
+      removeItem: (k: string) => void kv.delete(k),
+    })
+    vi.stubEnv('VITE_DROPBOX_APP_KEY', 'KEY')
+    vi.resetModules()
+    // Sign in through the real storage path, with an already-expired token.
+    const src = await import('../storage')
+    await src.kvSet(KEY, JSON.stringify({ refreshToken: 'R', accessToken: 'old', expiresAt: 1 }))
+    auth = await import('../dropboxauth')
+    await auth.initAuth()
+    expect(auth.isConnected()).toBe(true)
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
+  })
+
+  const stillWorksLater = async () => {
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ access_token: 'new', expires_in: 14400 })))
+    expect(await auth.getAccessToken()).toBe('new')
+  }
+
+  it('stays signed in while offline, and recovers once back online', async () => {
+    vi.stubGlobal('fetch', async () => { throw new TypeError('Failed to fetch') })
+    await expect(auth.getAccessToken()).rejects.toThrow(/still signed in/)
+    expect(auth.isConnected()).toBe(true)
+    await stillWorksLater()
+  })
+
+  it('stays signed in behind a wifi login page or a Dropbox outage', async () => {
+    for (const r of [
+      () => new Response('<html>Welcome aboard</html>'),
+      () => new Response('{"ok":true}'),
+      () => new Response('oops', { status: 503 }),
+    ]) {
+      vi.stubGlobal('fetch', async () => r())
+      await expect(auth.getAccessToken()).rejects.toThrow(/still signed in/)
+      expect(auth.isConnected()).toBe(true)
+    }
+    await stillWorksLater()
+  })
+
+  it('signs out when Dropbox says access was revoked', async () => {
+    vi.stubGlobal('fetch', async () => new Response('{"error":"invalid_grant"}', { status: 400 }))
+    await expect(auth.getAccessToken()).rejects.toThrow(/connect again/)
+    expect(auth.isConnected()).toBe(false)
   })
 })

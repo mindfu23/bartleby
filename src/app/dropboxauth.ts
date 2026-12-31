@@ -52,6 +52,10 @@ export interface StoredAuth {
 
 export class DropboxAuthError extends Error {}
 
+/** Dropbox itself said the grant is dead (revoked/expired): only a new sign-in
+ *  can help. Anything else, such as being offline, is worth trying again. */
+class GrantRejectedError extends DropboxAuthError {}
+
 /** The app key. Public by design under PKCE — not a secret. */
 export function appKey(): string {
   const key = import.meta.env.VITE_DROPBOX_APP_KEY as string | undefined
@@ -225,12 +229,16 @@ async function postToken(body: URLSearchParams): Promise<StoredAuth> {
     body,
   })
   const text = await res.text()
-  if (!res.ok) throw new DropboxAuthError(`Dropbox auth failed (${res.status}): ${text}`)
+  if (!res.ok) {
+    const Kind = text.includes('invalid_grant') ? GrantRejectedError : DropboxAuthError
+    throw new Kind(`Dropbox auth failed (${res.status}): ${text}`)
+  }
   const json = JSON.parse(text) as {
     access_token: string
     expires_in: number
     refresh_token?: string
   }
+  if (!json?.access_token) throw new DropboxAuthError('Unexpected sign-in response.')
   return {
     accessToken: json.access_token,
     // A refresh response omits refresh_token — keep the one we already hold.
@@ -339,7 +347,12 @@ export async function getAccessToken(): Promise<string> {
     save(next)
     return next.accessToken
   } catch (e) {
-    // A revoked/invalid refresh token can never recover — force a reconnect.
+    // Only Dropbox can declare the grant dead. Offline, a server error, or an
+    // airport/plane wifi login page answering in Dropbox's place must NOT sign
+    // the user out: the refresh token is still good, so keep it for next time.
+    if (!(e instanceof GrantRejectedError)) {
+      throw new DropboxAuthError('No connection to Dropbox right now. You’re still signed in; try again when you’re online.')
+    }
     disconnect()
     throw new DropboxAuthError(
       `Dropbox access was revoked or expired — please connect again. (${
